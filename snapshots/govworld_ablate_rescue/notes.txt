@@ -1,0 +1,5 @@
+version: govworld_ablate_rescue
+change:
+- z4-5 governance changed from RESCUE_LOW_SCORE to EGALITARIAN
+purpose:
+- test whether RESCUE zone advantage is caused by governance logic or only by z-band location

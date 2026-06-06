@@ -1,0 +1,883 @@
+#!/usr/bin/env python3
+import math
+import sys
+from pathlib import Path
+
+import pandas as pd
+from PySide6.QtCore import Qt, QTimer, QRectF
+from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QBrush, QImage
+from PySide6.QtWidgets import (
+    QApplication, QMainWindow, QWidget, QFileDialog, QMessageBox,
+    QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QPushButton, QSlider,
+    QComboBox, QSpinBox, QDoubleSpinBox, QCheckBox, QGroupBox, QLineEdit,
+    QGraphicsView, QGraphicsScene, QGraphicsEllipseItem, QGraphicsPathItem,
+    QSizePolicy
+)
+
+ZONE_NAMES = {0: "ELITE", 1: "EGALITARIAN", 2: "RESCUE", 3: "ADAPTIVE"}
+ZONE_NAME_TO_ID = {v: k for k, v in ZONE_NAMES.items()}
+
+VIP_EDGE = QColor("#00d5ff")
+NORMAL_EDGE = QColor("#2f2f2f")
+DIM_COLORS = {"x": QColor("#6baed6"), "y": QColor("#fc9272"), "z": QColor("#74c476")}
+
+PRESETS = {
+    "Global overview": {
+        "focus_mode": "global",
+        "zone_filter": "ALL",
+        "vip_mode": "ALL",
+        "axis_filter": "ALL",
+        "q_min": 0,
+        "focus_z": 0,
+        "focus_node": 67,
+        "radius": 2,
+        "max_links": 60,
+        "spread": 1.0,
+        "z_shift": 0.23,
+        "arc_strength": 0.25,
+        "color_by_axis": True,
+    },
+    "ELITE zone": {
+        "focus_mode": "z-band",
+        "zone_filter": "ELITE",
+        "vip_mode": "ALL",
+        "axis_filter": "ALL",
+        "q_min": 0,
+        "focus_z": 0,
+        "focus_node": 67,
+        "radius": 2,
+        "max_links": 40,
+        "spread": 1.0,
+        "z_shift": 0.23,
+        "arc_strength": 0.27,
+        "color_by_axis": True,
+    },
+    "Node 67 local": {
+        "focus_mode": "node-neighborhood",
+        "zone_filter": "ALL",
+        "vip_mode": "ALL",
+        "axis_filter": "ALL",
+        "q_min": 0,
+        "focus_z": 0,
+        "focus_node": 67,
+        "radius": 2,
+        "max_links": 30,
+        "spread": 1.0,
+        "z_shift": 0.23,
+        "arc_strength": 0.30,
+        "color_by_axis": True,
+    },
+    "VIP only": {
+        "focus_mode": "global",
+        "zone_filter": "ALL",
+        "vip_mode": "VIP only",
+        "axis_filter": "ALL",
+        "q_min": 0,
+        "focus_z": 0,
+        "focus_node": 67,
+        "radius": 2,
+        "max_links": 50,
+        "spread": 1.0,
+        "z_shift": 0.23,
+        "arc_strength": 0.25,
+        "color_by_axis": False,
+    },
+}
+
+HOP_COLUMNS = [
+    "cycle","node_id","out_port","next_node_id","pkt_id",
+    "src_x","src_y","src_z","dst_x","dst_y","dst_z",
+    "head","tail","class_is_vip"
+]
+
+
+def xyz_to_id(x: int, y: int, z: int) -> int:
+    return z * 16 + y * 4 + x
+
+
+def id_to_xyz(nid: int):
+    z = nid // 16
+    r = nid % 16
+    y = r // 4
+    x = r % 4
+    return x, y, z
+
+
+def zone_name_from_z(z: int) -> str:
+    return ZONE_NAMES[z // 2]
+
+
+def build_positions(spread: float = 1.0, z_shift: float = 0.23):
+    pos = {}
+    for z in range(8):
+        for y in range(4):
+            for x in range(4):
+                nid = xyz_to_id(x, y, z)
+                px = spread * (x + z * z_shift)
+                py = spread * ((3 - y) + z * z_shift)
+                pos[nid] = (px, py)
+    return pos
+
+
+def make_arc_points(p0, p1, axis_hint="x", strength=0.25, n=24):
+    x0, y0 = p0
+    x1, y1 = p1
+    mx, my = (x0 + x1) / 2, (y0 + y1) / 2
+    dx, dy = x1 - x0, y1 - y0
+    dist = math.hypot(dx, dy)
+    if dist == 0:
+        return [p0, p1]
+
+    nx, ny = -dy / dist, dx / dist
+    sign = 1.0
+    if axis_hint == "y":
+        sign = -1.0
+    elif axis_hint == "z":
+        sign = 1.0 if abs(dx) > abs(dy) else -1.0
+
+    bend = strength * max(0.4, dist) * sign
+    cx, cy = mx + bend * nx, my + bend * ny
+
+    pts = []
+    for i in range(n):
+        t = i / (n - 1)
+        xa = (1 - t) * (1 - t) * x0 + 2 * (1 - t) * t * cx + t * t * x1
+        ya = (1 - t) * (1 - t) * y0 + 2 * (1 - t) * t * cy + t * t * y1
+        pts.append((xa, ya))
+    return pts
+
+
+def infer_axis_from_nodes(node_id: int, next_node_id: int) -> str:
+    nx, ny, nz = id_to_xyz(int(next_node_id))
+    cx, cy, cz = id_to_xyz(int(node_id))
+    if nx != cx:
+        return "x"
+    if ny != cy:
+        return "y"
+    return "z"
+
+
+def enrich_moves(df: pd.DataFrame) -> pd.DataFrame:
+    out = df.copy()
+    out = out[out["next_node_id"] >= 0].copy()
+    axis = []
+    for _, r in out.iterrows():
+        if int(r["x"]) != int(r["next_x"]):
+            axis.append("x")
+        elif int(r["y"]) != int(r["next_y"]):
+            axis.append("y")
+        else:
+            axis.append("z")
+    out["axis"] = axis
+    return out
+
+
+def read_hop_csv(path: str) -> pd.DataFrame:
+    p = Path(path)
+    if not p.exists():
+        return pd.DataFrame(columns=HOP_COLUMNS)
+    with p.open("r", encoding="utf-8") as f:
+        first = f.readline().strip()
+    if first.startswith("cycle,"):
+        df = pd.read_csv(p)
+    else:
+        df = pd.read_csv(p, header=None, names=HOP_COLUMNS)
+    return df
+
+
+def node_distance_from_focus(df: pd.DataFrame, focus_node: int) -> pd.Series:
+    fx, fy, fz = id_to_xyz(focus_node)
+    return (df["x"] - fx).abs() + (df["y"] - fy).abs() + (df["z"] - fz).abs()
+
+
+class TopologyData:
+    def __init__(self, name: str):
+        self.name = name
+        self.node_df = None
+        self.move_df = None
+        self.hop_df = None
+        self.max_cycle = 1
+        self.max_q = 1
+
+    def load(self, node_path: str, move_path: str, hop_path: str):
+        self.node_df = pd.read_csv(node_path)
+        self.move_df = enrich_moves(pd.read_csv(move_path))
+        self.hop_df = read_hop_csv(hop_path)
+        if len(self.hop_df):
+            self.hop_df = self.hop_df[self.hop_df["next_node_id"] >= 0].copy()
+            self.hop_df["axis"] = [
+                infer_axis_from_nodes(n, nn)
+                for n, nn in zip(self.hop_df["node_id"], self.hop_df["next_node_id"])
+            ]
+        self.max_cycle = int(self.node_df["cycle"].max())
+        self.max_q = max(1, int(self.node_df["q_occ"].max()))
+
+    def valid_packets(self):
+        if self.hop_df is None or len(self.hop_df) == 0:
+            return []
+        pkt_ids = [int(v) for v in self.hop_df["pkt_id"].unique() if int(v) != 0]
+        pkt_ids.sort()
+        return pkt_ids
+
+    def longest_packet(self):
+        if self.hop_df is None or len(self.hop_df) == 0:
+            return None
+        counts = self.hop_df[self.hop_df["pkt_id"] != 0]["pkt_id"].value_counts()
+        if len(counts) == 0:
+            return None
+        return int(counts.index[0])
+
+    def filter_nodes(self, cycle: int, cfg: dict) -> pd.DataFrame:
+        df = self.node_df[self.node_df["cycle"] == cycle].copy()
+        if cfg["zone_filter"] != "ALL":
+            df = df[df["zone"] == ZONE_NAME_TO_ID[cfg["zone_filter"]]]
+        if cfg["vip_mode"] == "VIP only":
+            df = df[df["class_is_vip"] == 1]
+        elif cfg["vip_mode"] == "NORMAL only":
+            df = df[df["class_is_vip"] == 0]
+        df = df[df["q_occ"] >= cfg["q_min"]]
+        if cfg["focus_mode"] == "z-band":
+            df = df[df["z"].isin([cfg["focus_z"], min(cfg["focus_z"] + 1, 7)])]
+        elif cfg["focus_mode"] == "node-neighborhood":
+            df = df[node_distance_from_focus(df, cfg["focus_node"]) <= cfg["radius"]]
+        return df
+
+    def filter_moves(self, cycle: int, cfg: dict) -> pd.DataFrame:
+        df = self.move_df[self.move_df["cycle"] == cycle].copy()
+        df = df[df["next_node_id"] >= 0]
+        if cfg["zone_filter"] != "ALL":
+            wanted_z = [z for z in range(8) if zone_name_from_z(z) == cfg["zone_filter"]]
+            df = df[df["z"].isin(wanted_z)]
+        if cfg["vip_mode"] == "VIP only":
+            df = df[df["class_is_vip"] == 1]
+        elif cfg["vip_mode"] == "NORMAL only":
+            df = df[df["class_is_vip"] == 0]
+        if cfg["axis_filter"] != "ALL":
+            df = df[df["axis"] == cfg["axis_filter"].lower()]
+        if cfg["focus_mode"] == "z-band":
+            df = df[df["z"].isin([cfg["focus_z"], min(cfg["focus_z"] + 1, 7)])]
+        elif cfg["focus_mode"] == "node-neighborhood":
+            fx, fy, fz = id_to_xyz(cfg["focus_node"])
+            d = (df["x"] - fx).abs() + (df["y"] - fy).abs() + (df["z"] - fz).abs()
+            df = df[d <= cfg["radius"]]
+        if len(df) > cfg["max_links"]:
+            df = df.head(cfg["max_links"])
+        return df
+
+    def packet_rows(self, pkt_id: int) -> pd.DataFrame:
+        if self.hop_df is None or len(self.hop_df) == 0 or pkt_id is None:
+            return pd.DataFrame(columns=list(HOP_COLUMNS) + ["axis"])
+        df = self.hop_df[self.hop_df["pkt_id"] == pkt_id].sort_values(["cycle", "node_id"]).copy()
+        if len(df) == 0:
+            return df
+        df["hop_key"] = df["node_id"].astype(str) + "->" + df["next_node_id"].astype(str) + "@" + df["axis"]
+        df = df.loc[df["hop_key"].shift() != df["hop_key"]].copy()
+        return df
+
+
+class TopologyView(QGraphicsView):
+    def __init__(self, title: str):
+        super().__init__()
+        self.title = title
+        self.scene_obj = QGraphicsScene(self)
+        self.setScene(self.scene_obj)
+        self.setRenderHint(QPainter.Antialiasing, True)
+        self.setBackgroundBrush(QBrush(QColor("white")))
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.data = None
+        self.stats = {}
+
+    def set_data(self, data: TopologyData):
+        self.data = data
+
+    def draw_activity(self, cycle: int, cfg: dict):
+        self.scene_obj.clear()
+        if self.data is None or self.data.node_df is None:
+            return
+
+        pos = build_positions(cfg["spread"], cfg["z_shift"])
+        node_df = self.data.filter_nodes(cycle, cfg)
+        move_df = self.data.filter_moves(cycle, cfg)
+
+        padding = 50
+        scale = 120.0
+
+        shown_ids = set(int(n) for n in node_df["node_id"].tolist())
+        for nid in shown_ids:
+            px, py = pos[nid]
+            item = QGraphicsEllipseItem(px * scale - 2, py * scale - 2, 4, 4)
+            item.setPen(QPen(QColor("#cccccc")))
+            item.setBrush(QBrush(QColor("#e6e6e6")))
+            self.scene_obj.addItem(item)
+
+        for _, row in move_df.iterrows():
+            src = int(row["node_id"])
+            dst = int(row["next_node_id"])
+            axis_hint = row["axis"]
+            pts = make_arc_points(pos[src], pos[dst], axis_hint=axis_hint, strength=cfg["arc_strength"])
+            path = QPainterPath()
+            first = pts[0]
+            path.moveTo(first[0] * scale, first[1] * scale)
+            for p in pts[1:]:
+                path.lineTo(p[0] * scale, p[1] * scale)
+
+            if cfg["color_by_axis"]:
+                color = DIM_COLORS[axis_hint]
+                width = 3.0 if int(row["class_is_vip"]) == 1 else 2.0
+            else:
+                color = VIP_EDGE if int(row["class_is_vip"]) == 1 else NORMAL_EDGE
+                width = 3.4 if int(row["class_is_vip"]) == 1 else 2.1
+
+            item = QGraphicsPathItem(path)
+            item.setPen(QPen(color, width))
+            self.scene_obj.addItem(item)
+
+        max_q = max(1, self.data.max_q)
+        active_nodes = 0
+        for _, row in node_df.iterrows():
+            nid = int(row["node_id"])
+            px, py = pos[nid]
+            q = int(row["q_occ"])
+            has_flit = int(row["has_flit"])
+            grant_valid = int(row["grant_valid"])
+            if has_flit:
+                active_nodes += 1
+
+            size = 10 + 6 * has_flit + 8 * grant_valid
+            t = q / max_q
+            fill = QColor(int(80 + 170 * t), int(20 + 50 * (1 - t)), int(110 + 90 * (1 - t)))
+            edge = VIP_EDGE if int(row["class_is_vip"]) else QColor("#111111")
+
+            item = QGraphicsEllipseItem(px * scale - size/2, py * scale - size/2, size, size)
+            item.setPen(QPen(edge, 1.2 if grant_valid else 0.8))
+            item.setBrush(QBrush(fill))
+            item.setToolTip(
+                f"{self.title}\nnode={nid}\n"
+                f"x={int(row['x'])} y={int(row['y'])} z={int(row['z'])}\n"
+                f"zone={ZONE_NAMES[int(row['zone'])]}\nq_occ={q}\n"
+                f"has_flit={has_flit}\ngrant_valid={grant_valid}\nclass_is_vip={int(row['class_is_vip'])}"
+            )
+            self.scene_obj.addItem(item)
+
+        active_links = len(move_df)
+        vip_links = int((move_df["class_is_vip"] == 1).sum()) if len(move_df) else 0
+
+        t = self.scene_obj.addText(f"{self.title} — activity — cycle {cycle}")
+        t.setDefaultTextColor(QColor("#111111"))
+        t.setPos(0, -32)
+        info = self.scene_obj.addText(
+            f"Active nodes: {active_nodes}\nActive links: {active_links}\nVIP links: {vip_links}\nMode: {cfg['focus_mode']}"
+        )
+        info.setDefaultTextColor(QColor("#111111"))
+        info.setPos(520, 10)
+
+        rect = self.scene_obj.itemsBoundingRect().adjusted(-padding, -padding, padding, padding)
+        self.scene_obj.setSceneRect(rect)
+        self.fitInView(rect, Qt.KeepAspectRatio)
+        self.stats = {"active_nodes": active_nodes, "active_links": active_links, "vip_links": vip_links}
+
+    def draw_packet(self, pkt_df: pd.DataFrame, packet_id: int, hop_index: int, point_index: int, cfg: dict):
+        self.scene_obj.clear()
+        pos = build_positions(cfg["spread"], cfg["z_shift"])
+        padding = 50
+        scale = 120.0
+
+        for nid in sorted(pos.keys()):
+            px, py = pos[nid]
+            item = QGraphicsEllipseItem(px * scale - 3, py * scale - 3, 6, 6)
+            item.setPen(QPen(QColor("#aaaaaa")))
+            item.setBrush(QBrush(QColor("#f0f0f0")))
+            self.scene_obj.addItem(item)
+
+        if len(pkt_df) == 0 or packet_id is None:
+            t = self.scene_obj.addText(f"{self.title} — no packet selected")
+            t.setDefaultTextColor(QColor("#111111"))
+            rect = self.scene_obj.itemsBoundingRect().adjusted(-padding, -padding, padding, padding)
+            self.scene_obj.setSceneRect(rect)
+            self.fitInView(rect, Qt.KeepAspectRatio)
+            return
+
+        hop_paths = []
+        for _, row in pkt_df.iterrows():
+            src = int(row["node_id"])
+            dst = int(row["next_node_id"])
+            path = make_arc_points(pos[src], pos[dst], axis_hint=row["axis"], strength=cfg["arc_strength"], n=40)
+            hop_paths.append((row, path))
+
+        hop_index = max(0, min(hop_index, len(hop_paths) - 1))
+        point_index = max(0, min(point_index, len(hop_paths[hop_index][1]) - 1))
+
+        for k in range(hop_index):
+            _, path = hop_paths[k]
+            qpath = QPainterPath()
+            first = path[0]
+            qpath.moveTo(first[0] * scale, first[1] * scale)
+            for p in path[1:]:
+                qpath.lineTo(p[0] * scale, p[1] * scale)
+            item = QGraphicsPathItem(qpath)
+            item.setPen(QPen(QColor("#9ecae1"), 2.0))
+            self.scene_obj.addItem(item)
+
+        row, path = hop_paths[hop_index]
+        qpath = QPainterPath()
+        first = path[0]
+        qpath.moveTo(first[0] * scale, first[1] * scale)
+        for p in path[:point_index + 1]:
+            qpath.lineTo(p[0] * scale, p[1] * scale)
+        item = QGraphicsPathItem(qpath)
+        item.setPen(QPen(QColor("#00d5ff"), 3.0))
+        self.scene_obj.addItem(item)
+
+        px, py = path[point_index]
+        dot = QGraphicsEllipseItem(px * scale - 8, py * scale - 8, 16, 16)
+        dot.setPen(QPen(QColor("white"), 1.2))
+        dot.setBrush(QBrush(QColor("#ff4d4d")))
+        self.scene_obj.addItem(dot)
+
+        src = int(row["node_id"]); dst = int(row["next_node_id"])
+        sx, sy = pos[src]; dx, dy = pos[dst]
+        start = QGraphicsEllipseItem(sx * scale - 5, sy * scale - 5, 10, 10)
+        start.setPen(QPen(QColor("black"), 0.7))
+        start.setBrush(QBrush(QColor("#2ca02c")))
+        self.scene_obj.addItem(start)
+        end = QGraphicsEllipseItem(dx * scale - 5, dy * scale - 5, 10, 10)
+        end.setPen(QPen(QColor("black"), 0.7))
+        end.setBrush(QBrush(QColor("#ff7f0e")))
+        self.scene_obj.addItem(end)
+
+        title = self.scene_obj.addText(f"{self.title} — packet {packet_id} — cycle {int(row['cycle'])}")
+        title.setDefaultTextColor(QColor("#111111"))
+        title.setPos(0, -32)
+        info = self.scene_obj.addText(
+            f"Hop {hop_index + 1}/{len(hop_paths)}\n"
+            f"Node {src} -> {dst}\n"
+            f"src=({int(row['src_x'])},{int(row['src_y'])},{int(row['src_z'])})\n"
+            f"dst=({int(row['dst_x'])},{int(row['dst_y'])},{int(row['dst_z'])})\n"
+            f"head={int(row['head'])} tail={int(row['tail'])} vip={int(row['class_is_vip'])}"
+        )
+        info.setDefaultTextColor(QColor("#111111"))
+        info.setPos(500, 10)
+
+        rect = self.scene_obj.itemsBoundingRect().adjusted(-padding, -padding, padding, padding)
+        self.scene_obj.setSceneRect(rect)
+        self.fitInView(rect, Qt.KeepAspectRatio)
+
+    def export_png(self, filepath: str):
+        rect = self.scene_obj.sceneRect()
+        image = QImage(int(rect.width()), int(rect.height()), QImage.Format_ARGB32)
+        image.fill(Qt.white)
+        painter = QPainter(image)
+        self.scene_obj.render(painter, QRectF(image.rect()), rect)
+        painter.end()
+        image.save(filepath)
+
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("NoC Packet Desktop Viewer v3")
+        self.resize(1680, 980)
+
+        self.torus_data = TopologyData("Torus")
+        self.fbfly_data = TopologyData("FBFly128")
+
+        self.activity_mode = True
+        self.packet_timer = QTimer(self)
+        self.packet_timer.timeout.connect(self.advance_packet_phase)
+        self.packet_point_index = 0
+
+        self._build_ui()
+        self._set_defaults()
+
+    def _build_ui(self):
+        central = QWidget()
+        self.setCentralWidget(central)
+        main_layout = QHBoxLayout(central)
+
+        control_widget = QWidget()
+        control_widget.setMaximumWidth(460)
+        control_layout = QVBoxLayout(control_widget)
+
+        file_group = QGroupBox("Files")
+        fg = QGridLayout(file_group)
+        self.torus_node_edit = QLineEdit("node_trace.csv")
+        self.torus_move_edit = QLineEdit("packet_move_trace.csv")
+        self.torus_hop_edit = QLineEdit("packet_hop_trace.csv")
+        self.fbfly_node_edit = QLineEdit("node_trace_fbfly128.csv")
+        self.fbfly_move_edit = QLineEdit("packet_move_trace_fbfly128.csv")
+        self.fbfly_hop_edit = QLineEdit("packet_hop_trace_fbfly128.csv")
+        rows = [
+            ("Torus node", self.torus_node_edit),
+            ("Torus move", self.torus_move_edit),
+            ("Torus hop", self.torus_hop_edit),
+            ("FBFly node", self.fbfly_node_edit),
+            ("FBFly move", self.fbfly_move_edit),
+            ("FBFly hop", self.fbfly_hop_edit),
+        ]
+        for r, (label, edit) in enumerate(rows):
+            fg.addWidget(QLabel(label), r, 0)
+            fg.addWidget(edit, r, 1)
+            fg.addWidget(self._browse_btn(edit), r, 2)
+        self.load_btn = QPushButton("Load / Reload")
+        self.load_btn.clicked.connect(self.load_data)
+        fg.addWidget(self.load_btn, len(rows), 0, 1, 3)
+        control_layout.addWidget(file_group)
+
+        preset_group = QGroupBox("Presets")
+        pg = QHBoxLayout(preset_group)
+        self.preset_combo = QComboBox()
+        self.preset_combo.addItems(list(PRESETS.keys()))
+        btn = QPushButton("Apply")
+        btn.clicked.connect(self.apply_preset)
+        pg.addWidget(self.preset_combo)
+        pg.addWidget(btn)
+        control_layout.addWidget(preset_group)
+
+        mode_group = QGroupBox("Mode")
+        mg = QHBoxLayout(mode_group)
+        self.mode_combo = QComboBox()
+        self.mode_combo.addItems(["Activity view", "Packet view"])
+        self.mode_combo.currentIndexChanged.connect(self.on_mode_changed)
+        mg.addWidget(self.mode_combo)
+        control_layout.addWidget(mode_group)
+
+        filter_group = QGroupBox("Activity controls")
+        grid = QGridLayout(filter_group)
+        self.focus_mode_combo = QComboBox(); self.focus_mode_combo.addItems(["global", "z-band", "node-neighborhood"])
+        self.zone_combo = QComboBox(); self.zone_combo.addItems(["ALL", "ELITE", "EGALITARIAN", "RESCUE", "ADAPTIVE"])
+        self.vip_combo = QComboBox(); self.vip_combo.addItems(["ALL", "VIP only", "NORMAL only"])
+        self.axis_combo = QComboBox(); self.axis_combo.addItems(["ALL", "X", "Y", "Z"])
+        self.q_min_spin = QSpinBox(); self.q_min_spin.setRange(0, 100)
+        self.focus_z_spin = QSpinBox(); self.focus_z_spin.setRange(0, 7)
+        self.focus_node_spin = QSpinBox(); self.focus_node_spin.setRange(0, 127)
+        self.radius_spin = QSpinBox(); self.radius_spin.setRange(0, 8)
+        self.max_links_spin = QSpinBox(); self.max_links_spin.setRange(1, 500)
+        self.spread_spin = QDoubleSpinBox(); self.spread_spin.setRange(0.5, 3.0); self.spread_spin.setSingleStep(0.05)
+        self.z_shift_spin = QDoubleSpinBox(); self.z_shift_spin.setRange(0.05, 1.0); self.z_shift_spin.setSingleStep(0.01)
+        self.arc_strength_spin = QDoubleSpinBox(); self.arc_strength_spin.setRange(0.05, 1.0); self.arc_strength_spin.setSingleStep(0.01)
+        self.color_by_axis_cb = QCheckBox("Color links by dimension")
+
+        items = [
+            ("Focus mode", self.focus_mode_combo),
+            ("Zone", self.zone_combo),
+            ("Traffic class", self.vip_combo),
+            ("Axis", self.axis_combo),
+            ("Min q_occ", self.q_min_spin),
+            ("z-band start", self.focus_z_spin),
+            ("focus node id", self.focus_node_spin),
+            ("Neighborhood radius", self.radius_spin),
+            ("Max links", self.max_links_spin),
+            ("Node spacing", self.spread_spin),
+            ("z offset", self.z_shift_spin),
+            ("Arc strength", self.arc_strength_spin),
+        ]
+        for row, (label, widget) in enumerate(items):
+            grid.addWidget(QLabel(label), row, 0)
+            grid.addWidget(widget, row, 1)
+        grid.addWidget(self.color_by_axis_cb, len(items), 0, 1, 2)
+        act_btn = QPushButton("Refresh activity view")
+        act_btn.clicked.connect(self.update_views)
+        grid.addWidget(act_btn, len(items)+1, 0, 1, 2)
+        control_layout.addWidget(filter_group)
+
+        timeline_group = QGroupBox("Activity timeline")
+        tg = QGridLayout(timeline_group)
+        self.cycle_slider = QSlider(Qt.Horizontal)
+        self.cycle_slider.setMinimum(1); self.cycle_slider.setMaximum(300)
+        self.cycle_slider.valueChanged.connect(self.on_cycle_changed)
+        self.cycle_label = QLabel("Cycle: 1")
+        tg.addWidget(self.cycle_label, 0, 0, 1, 2)
+        tg.addWidget(self.cycle_slider, 1, 0, 1, 2)
+        control_layout.addWidget(timeline_group)
+
+        packet_group = QGroupBox("Packet player")
+        pg2 = QGridLayout(packet_group)
+        self.packet_source_combo = QComboBox(); self.packet_source_combo.addItems(["FBFly128", "Torus"])
+        self.packet_source_combo.currentIndexChanged.connect(self.refresh_packet_combo)
+        self.packet_combo = QComboBox()
+        self.longest_btn = QPushButton("Use longest packet")
+        self.longest_btn.clicked.connect(self.use_longest_packet)
+        self.packet_hop_slider = QSlider(Qt.Horizontal)
+        self.packet_hop_slider.setMinimum(1); self.packet_hop_slider.setMaximum(1)
+        self.packet_hop_slider.valueChanged.connect(self.on_packet_hop_changed)
+        self.packet_hop_label = QLabel("Hop: 1")
+        self.packet_interval_spin = QSpinBox(); self.packet_interval_spin.setRange(20, 1000); self.packet_interval_spin.setValue(35); self.packet_interval_spin.setSuffix(" ms")
+        self.packet_substeps_spin = QSpinBox(); self.packet_substeps_spin.setRange(1, 40); self.packet_substeps_spin.setValue(20)
+        self.packet_prev_btn = QPushButton("⏮"); self.packet_prev_btn.clicked.connect(self.prev_hop)
+        self.packet_play_btn = QPushButton("▶ Play packet"); self.packet_play_btn.clicked.connect(self.toggle_packet_play)
+        self.packet_next_btn = QPushButton("⏭"); self.packet_next_btn.clicked.connect(self.next_hop)
+
+        pg2.addWidget(QLabel("Packet source"), 0, 0); pg2.addWidget(self.packet_source_combo, 0, 1)
+        pg2.addWidget(QLabel("Packet ID"), 1, 0); pg2.addWidget(self.packet_combo, 1, 1)
+        pg2.addWidget(self.longest_btn, 2, 0, 1, 2)
+        pg2.addWidget(self.packet_hop_label, 3, 0, 1, 2)
+        pg2.addWidget(self.packet_hop_slider, 4, 0, 1, 2)
+        pg2.addWidget(QLabel("Frame interval"), 5, 0); pg2.addWidget(self.packet_interval_spin, 5, 1)
+        pg2.addWidget(QLabel("Substeps"), 6, 0); pg2.addWidget(self.packet_substeps_spin, 6, 1)
+        pg2.addWidget(self.packet_prev_btn, 7, 0)
+        pg2.addWidget(self.packet_play_btn, 7, 1)
+        pg2.addWidget(self.packet_next_btn, 8, 0, 1, 2)
+        self.packet_combo.currentIndexChanged.connect(self.on_packet_changed)
+        control_layout.addWidget(packet_group)
+
+        export_group = QGroupBox("Export")
+        eg = QVBoxLayout(export_group)
+        export_t = QPushButton("Export Torus PNG")
+        export_f = QPushButton("Export FBFly PNG")
+        export_b = QPushButton("Export side-by-side PNG")
+        export_t.clicked.connect(lambda: self.export_single("torus"))
+        export_f.clicked.connect(lambda: self.export_single("fbfly"))
+        export_b.clicked.connect(self.export_combined)
+        eg.addWidget(export_t); eg.addWidget(export_f); eg.addWidget(export_b)
+        control_layout.addWidget(export_group)
+
+        self.status_label = QLabel("Load data first.")
+        self.status_label.setWordWrap(True)
+        control_layout.addWidget(self.status_label)
+        control_layout.addStretch(1)
+
+        main_layout.addWidget(control_widget)
+
+        right_side = QWidget()
+        rl = QHBoxLayout(right_side)
+        self.torus_view = TopologyView("Torus")
+        self.fbfly_view = TopologyView("FBFly128")
+        rl.addWidget(self.torus_view, 1)
+        rl.addWidget(self.fbfly_view, 1)
+        main_layout.addWidget(right_side, 1)
+
+    def _browse_btn(self, target_edit: QLineEdit):
+        btn = QPushButton("...")
+        btn.setMaximumWidth(35)
+        def choose():
+            path, _ = QFileDialog.getOpenFileName(self, "Choose file", str(Path.cwd()), "CSV Files (*.csv);;All Files (*)")
+            if path:
+                target_edit.setText(path)
+        btn.clicked.connect(choose)
+        return btn
+
+    def _set_defaults(self):
+        self.apply_preset_values(PRESETS["Global overview"])
+        self.on_mode_changed(0)
+
+    def current_cfg(self) -> dict:
+        return {
+            "focus_mode": self.focus_mode_combo.currentText(),
+            "zone_filter": self.zone_combo.currentText(),
+            "vip_mode": self.vip_combo.currentText(),
+            "axis_filter": self.axis_combo.currentText(),
+            "q_min": self.q_min_spin.value(),
+            "focus_z": self.focus_z_spin.value(),
+            "focus_node": self.focus_node_spin.value(),
+            "radius": self.radius_spin.value(),
+            "max_links": self.max_links_spin.value(),
+            "spread": self.spread_spin.value(),
+            "z_shift": self.z_shift_spin.value(),
+            "arc_strength": self.arc_strength_spin.value(),
+            "color_by_axis": self.color_by_axis_cb.isChecked(),
+        }
+
+    def apply_preset_values(self, cfg: dict):
+        self.focus_mode_combo.setCurrentText(cfg["focus_mode"])
+        self.zone_combo.setCurrentText(cfg["zone_filter"])
+        self.vip_combo.setCurrentText(cfg["vip_mode"])
+        self.axis_combo.setCurrentText(cfg["axis_filter"])
+        self.q_min_spin.setValue(cfg["q_min"])
+        self.focus_z_spin.setValue(cfg["focus_z"])
+        self.focus_node_spin.setValue(cfg["focus_node"])
+        self.radius_spin.setValue(cfg["radius"])
+        self.max_links_spin.setValue(cfg["max_links"])
+        self.spread_spin.setValue(cfg["spread"])
+        self.z_shift_spin.setValue(cfg["z_shift"])
+        self.arc_strength_spin.setValue(cfg["arc_strength"])
+        self.color_by_axis_cb.setChecked(cfg["color_by_axis"])
+
+    def apply_preset(self):
+        self.apply_preset_values(PRESETS[self.preset_combo.currentText()])
+        self.update_views()
+
+    def load_data(self):
+        try:
+            self.torus_data.load(self.torus_node_edit.text().strip(), self.torus_move_edit.text().strip(), self.torus_hop_edit.text().strip())
+            self.fbfly_data.load(self.fbfly_node_edit.text().strip(), self.fbfly_move_edit.text().strip(), self.fbfly_hop_edit.text().strip())
+            self.torus_view.set_data(self.torus_data)
+            self.fbfly_view.set_data(self.fbfly_data)
+            max_cycle = min(self.torus_data.max_cycle, self.fbfly_data.max_cycle)
+            self.cycle_slider.setMaximum(max_cycle)
+            max_q = max(self.torus_data.max_q, self.fbfly_data.max_q)
+            self.q_min_spin.setMaximum(max_q)
+            self.refresh_packet_combo()
+            self.status_label.setText(f"Loaded. max_cycle={max_cycle}, max_q={max_q}")
+            self.update_views()
+        except Exception as e:
+            QMessageBox.critical(self, "Load failed", str(e))
+            self.status_label.setText(f"Load failed: {e}")
+
+    def current_packet_data(self) -> TopologyData:
+        return self.fbfly_data if self.packet_source_combo.currentText() == "FBFly128" else self.torus_data
+
+    def refresh_packet_combo(self):
+        data = self.current_packet_data()
+        self.packet_combo.blockSignals(True)
+        self.packet_combo.clear()
+        for pkt_id in data.valid_packets():
+            self.packet_combo.addItem(str(pkt_id), pkt_id)
+        self.packet_combo.blockSignals(False)
+        if self.packet_combo.count():
+            self.packet_combo.setCurrentIndex(0)
+        self.on_packet_changed()
+
+    def selected_packet_id(self):
+        if self.packet_combo.count() == 0:
+            return None
+        data = self.packet_combo.currentData()
+        return int(data) if data is not None else int(self.packet_combo.currentText())
+
+    def use_longest_packet(self):
+        data = self.current_packet_data()
+        pkt = data.longest_packet()
+        if pkt is None:
+            return
+        idx = self.packet_combo.findData(pkt)
+        if idx >= 0:
+            self.packet_combo.setCurrentIndex(idx)
+        self.on_packet_changed()
+
+    def on_mode_changed(self, idx):
+        self.activity_mode = (self.mode_combo.currentText() == "Activity view")
+        self.update_views()
+
+    def on_cycle_changed(self, value):
+        self.cycle_label.setText(f"Cycle: {value}")
+        if self.activity_mode:
+            self.update_views()
+
+    def on_packet_changed(self):
+        pkt_id = self.selected_packet_id()
+        data = self.current_packet_data()
+        pkt_df = data.packet_rows(pkt_id) if pkt_id is not None else pd.DataFrame()
+        hops = max(1, len(pkt_df))
+        self.packet_hop_slider.blockSignals(True)
+        self.packet_hop_slider.setMaximum(hops)
+        self.packet_hop_slider.setValue(1)
+        self.packet_hop_slider.blockSignals(False)
+        self.packet_hop_label.setText(f"Hop: 1 / {hops}")
+        self.packet_point_index = 0
+        if not self.activity_mode:
+            self.update_views()
+
+    def on_packet_hop_changed(self, value):
+        data = self.current_packet_data()
+        pkt_id = self.selected_packet_id()
+        pkt_df = data.packet_rows(pkt_id) if pkt_id is not None else pd.DataFrame()
+        self.packet_hop_label.setText(f"Hop: {value} / {max(1, len(pkt_df))}")
+        self.packet_point_index = 0
+        if not self.activity_mode:
+            self.update_views()
+
+    def update_views(self):
+        cfg = self.current_cfg()
+        if self.activity_mode:
+            if self.torus_data.node_df is not None:
+                self.torus_view.draw_activity(self.cycle_slider.value(), cfg)
+            if self.fbfly_data.node_df is not None:
+                self.fbfly_view.draw_activity(self.cycle_slider.value(), cfg)
+            self.status_label.setText(
+                f"Activity view | cycle {self.cycle_slider.value()} | "
+                f"Torus links={self.torus_view.stats.get('active_links', 0)} | "
+                f"FBFly links={self.fbfly_view.stats.get('active_links', 0)}"
+            )
+        else:
+            pkt_id = self.selected_packet_id()
+            data = self.current_packet_data()
+            pkt_df = data.packet_rows(pkt_id) if pkt_id is not None else pd.DataFrame()
+            hop_index = max(0, self.packet_hop_slider.value() - 1)
+
+            if self.packet_source_combo.currentText() == "FBFly128":
+                self.torus_view.scene_obj.clear()
+                self.fbfly_view.draw_packet(pkt_df, pkt_id, hop_index, self.packet_point_index, cfg)
+            else:
+                self.fbfly_view.scene_obj.clear()
+                self.torus_view.draw_packet(pkt_df, pkt_id, hop_index, self.packet_point_index, cfg)
+
+            self.status_label.setText(
+                f"Packet view | source={self.packet_source_combo.currentText()} | "
+                f"packet_id={pkt_id} | hop={hop_index + 1 if len(pkt_df) else 0}/{len(pkt_df)}"
+            )
+
+    def prev_hop(self):
+        v = max(1, self.packet_hop_slider.value() - 1)
+        self.packet_hop_slider.setValue(v)
+
+    def next_hop(self):
+        v = min(self.packet_hop_slider.maximum(), self.packet_hop_slider.value() + 1)
+        self.packet_hop_slider.setValue(v)
+
+    def advance_packet_phase(self):
+        if self.activity_mode:
+            return
+        data = self.current_packet_data()
+        pkt_id = self.selected_packet_id()
+        pkt_df = data.packet_rows(pkt_id) if pkt_id is not None else pd.DataFrame()
+        if len(pkt_df) == 0:
+            return
+        hop_index = max(0, self.packet_hop_slider.value() - 1)
+        row = pkt_df.iloc[min(hop_index, len(pkt_df) - 1)]
+        pos = build_positions(self.spread_spin.value(), self.z_shift_spin.value())
+        path = make_arc_points(pos[int(row["node_id"])], pos[int(row["next_node_id"])], axis_hint=row["axis"], strength=self.arc_strength_spin.value(), n=40)
+        self.packet_point_index += 1
+        if self.packet_point_index >= len(path):
+            self.packet_point_index = 0
+            if self.packet_hop_slider.value() >= self.packet_hop_slider.maximum():
+                self.packet_hop_slider.setValue(1)
+            else:
+                self.packet_hop_slider.setValue(self.packet_hop_slider.value() + 1)
+        self.update_views()
+
+    def toggle_packet_play(self):
+        if self.packet_timer.isActive():
+            self.packet_timer.stop()
+            self.packet_play_btn.setText("▶ Play packet")
+        else:
+            self.packet_timer.start(self.packet_interval_spin.value())
+            self.packet_play_btn.setText("⏸ Pause packet")
+
+    def export_single(self, which: str):
+        default_name = f"{which}.png"
+        path, _ = QFileDialog.getSaveFileName(self, "Export PNG", default_name, "PNG Files (*.png)")
+        if not path:
+            return
+        if which == "torus":
+            self.torus_view.export_png(path)
+        else:
+            self.fbfly_view.export_png(path)
+        self.status_label.setText(f"Exported: {path}")
+
+    def export_combined(self):
+        path, _ = QFileDialog.getSaveFileName(self, "Export side-by-side PNG", "torus_fbfly.png", "PNG Files (*.png)")
+        if not path:
+            return
+        left = self.torus_view.grab()
+        right = self.fbfly_view.grab()
+        w = left.width() + right.width()
+        h = max(left.height(), right.height())
+        image = QImage(w, h, QImage.Format_ARGB32)
+        image.fill(Qt.white)
+        painter = QPainter(image)
+        painter.drawPixmap(0, 0, left)
+        painter.drawPixmap(left.width(), 0, right)
+        painter.end()
+        image.save(path)
+        self.status_label.setText(f"Exported side-by-side: {path}")
+
+
+def main():
+    app = QApplication(sys.argv)
+    app.setApplicationName("NoC Packet Desktop Viewer v3")
+    window = MainWindow()
+    window.show()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()

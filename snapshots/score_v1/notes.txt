@@ -1,0 +1,4 @@
+version: score_v1
+features:
+- based on score_v0
+- congestion bonus changed from +1 to +2

@@ -1,0 +1,11 @@
+version: score_v0
+features:
+- fixed 3-flit packet
+- score-based adaptive QoS
+- use F_AGE as score
+- seed VIP score init = 2
+- seed NORMAL score init = 0
+- NORMAL forward increment = +1
+- VIP forward increment = +2
+- congestion bonus = +1
+- service class VIP if seed VIP or score >= 6

@@ -1,0 +1,2 @@
+module class_stats_scoreboard;
+endmodule

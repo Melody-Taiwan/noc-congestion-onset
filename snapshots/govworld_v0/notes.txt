@@ -1,0 +1,8 @@
+version: govworld_v0
+features:
+- score_v0 adaptive QoS kept
+- heterogeneous governance by z-layer
+- z0-1: elite-first
+- z2-3: egalitarian
+- z4-5: rescue-low-score
+- z6-7: adaptive (elite when light, egalitarian when congested)
